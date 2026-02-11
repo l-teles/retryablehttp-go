@@ -1,6 +1,7 @@
 package retryablehttp
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -50,7 +51,7 @@ func (c *Client) Do(req *Request) (*http.Response, error) {
 		if req.hasAuth() && req.Auth.Type == DigestAuth {
 			digestTransport := dac.NewTransport(req.Auth.Username, req.Auth.Password)
 			digestTransport.HTTPClient = c.HTTPClient
-			resp, err = digestTransport.RoundTrip(req.Request)
+			resp, err = c.doDigestAuth(digestTransport, req.Request)
 		} else {
 			// Attempt the request with standard behavior
 			resp, err = c.HTTPClient.Do(req.Request)
@@ -131,6 +132,57 @@ func (c *Client) Do(req *Request) (*http.Response, error) {
 	}
 	c.closeIdleConnections()
 	return nil, fmt.Errorf("%s %s giving up after %d attempts: %w", req.Method, req.URL, retryMax+1, err)
+}
+
+// doDigestAuth wraps the digest transport RoundTrip to preserve custom headers
+func (c *Client) doDigestAuth(digestTransport dac.DigestTransport, req *http.Request) (*http.Response, error) {
+	customTransport := &headerPreservingDigestTransport{
+		digestTransport: digestTransport,
+	}
+	return customTransport.RoundTrip(req)
+}
+
+// headerPreservingDigestTransport wraps the digest transport to preserve custom headers
+type headerPreservingDigestTransport struct {
+	digestTransport dac.DigestTransport
+}
+
+// RoundTrip implements http.RoundTripper with header preservation
+func (t *headerPreservingDigestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// Store original headers
+	originalHeaders := req.Header.Clone()
+	
+	// Get digest auth credentials
+	username := t.digestTransport.Username
+	password := t.digestTransport.Password
+	method := req.Method
+	uri := req.URL.String()
+	
+	var body string
+	if req.Body != nil {
+		buf := new(bytes.Buffer)
+		_, readErr := buf.ReadFrom(req.Body)
+		if readErr != nil {
+			return nil, readErr
+		}
+		body = buf.String()
+		// Reset body for potential reuse
+		req.Body = io.NopCloser(bytes.NewReader(buf.Bytes()))
+	}
+	
+	dr := dac.NewRequest(username, password, method, uri, body)
+	if t.digestTransport.HTTPClient != nil {
+		dr.HTTPClient = t.digestTransport.HTTPClient
+	}
+	
+	// Copy ALL headers from the original request
+	for key, values := range originalHeaders {
+		for _, value := range values {
+			dr.Header.Add(key, value)
+		}
+	}
+	
+	return dr.Execute()
 }
 
 // Try to read the response body so we can reuse this connection.
